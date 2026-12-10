@@ -808,11 +808,46 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(bytes))
 }
 
+// Bound retained disk-write blobs independently of the in-memory cache.
+const WRITE_QUEUE_LIMIT: u64 = 256 * 1024 * 1024;
+static WRITE_QUEUE_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITE_QUEUE_PEAK: AtomicU64 = AtomicU64::new(0);
+static WRITE_QUEUE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+struct WriteReservation(u64);
+
+impl WriteReservation {
+    fn reserve(bytes: u64) -> Option<Self> {
+        WRITE_QUEUE_BYTES
+            .fetch_update(Relaxed, Relaxed, |queued| {
+                queued.checked_add(bytes).filter(|total| *total <= WRITE_QUEUE_LIMIT)
+            })
+            .map(|queued| {
+                WRITE_QUEUE_PEAK.fetch_max(queued + bytes, Relaxed);
+                Self(bytes)
+            })
+            .ok()
+    }
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        WRITE_QUEUE_BYTES.fetch_sub(self.0, Relaxed);
+    }
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+        reservation: WriteReservation,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -826,6 +861,12 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let Some(reservation) = WriteReservation::reserve(blob.len() as u64) else {
+        if WRITE_QUEUE_SKIPPED.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!("pipeline blobs: disk-write queue full, skipping cache writes");
+        }
+        return;
+    };
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -834,6 +875,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        reservation,
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
@@ -874,9 +916,11 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, name, blob, replace, reservation } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
+                        drop(blob);
+                        drop(reservation);
                     }
                     Job::Created => {
                         save_created();
@@ -966,6 +1010,11 @@ pub(crate) fn end() {
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {
+    tracing::info!(
+        peak_mib = WRITE_QUEUE_PEAK.load(Relaxed) as f64 / 1048576.0,
+        skipped = WRITE_QUEUE_SKIPPED.load(Relaxed),
+        "pipeline blob write queue"
+    );
     let refused = {
         let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
         let n: u64 = refused.values().sum();
