@@ -380,7 +380,7 @@ pub(crate) struct State {
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
-    far_sun_atlas: bool,
+    far_sun_tile: u32,
     /// The host list's last uses of its textures (`HostList::uses_key`)
     /// and the depth view's use when the targets were last noted as used:
     /// while both are the same they are not noted again
@@ -2611,7 +2611,7 @@ impl State {
             depth,
             targets_key,
             depth_state,
-            far_sun_atlas,
+            far_sun_tile,
             targets_noted,
             topology,
             topology_set,
@@ -2677,7 +2677,7 @@ impl State {
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
-        *far_sun_atlas = false;
+        *far_sun_tile = 0;
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
@@ -3061,21 +3061,23 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        self.far_sun_atlas = false;
+        self.far_sun_tile = 0;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let view = record.depth_desc();
             self.depth_state = depth_state(texture, view.as_ref());
-            if self.target_handles.is_empty() && far_sun_shadows_enabled() {
+            if self.target_handles.iter().all(|&handle| handle == 0) && far_sun_shadows_enabled() {
                 // SAFETY: the target lookup holds a live host resource, and a
                 // TEXTURE2D DSV initializes the Texture2D member of its union.
                 let desc = unsafe { texture.GetDesc() };
-                self.far_sun_atlas = is_sun_atlas(&desc) && view.is_some_and(|view| {
+                if view.is_none_or(|view| {
                     view.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
                         && view.Flags.0 == 0
                         && unsafe { view.Anonymous.Texture2D.MipSlice == 0 }
-                });
+                }) {
+                    self.far_sun_tile = sun_atlas_tile(&desc);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -5505,18 +5507,23 @@ impl State {
     /// Reuse the stock clears and near/local passes; omit just the mesh
     /// dispatch in the two far viewports of the measured Series S sun atlas.
     fn skip_far_sun_mesh(&self, pipeline: &crate::pipeline::host::HostPipeline) -> bool {
-        if !self.far_sun_atlas || !far_sun_viewport(&self.viewports) || !pipeline.mesh
-            || pipeline.samples != 1
-            || pipeline.stages.is_empty()
-            || pipeline.stages.iter().any(|stage| {
+        let eligible = far_sun_viewport(self.far_sun_tile, &self.viewports) && pipeline.mesh
+            && pipeline.samples == 1
+            && !pipeline.stages.is_empty()
+            && !pipeline.stages.iter().any(|stage| {
                 !stage.root_uavs.is_empty()
                     || stage.plan.table_used.iter().any(|view| view.kind == larp_shader::ResourceType::Uav)
                     || stage.plan.memory
                     || stage.plan.tables.iter().any(|table| !table.indexed.is_empty())
-            })
-        {
+            });
+        if !eligible {
             return false;
         }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(
+            tile = self.far_sun_tile, viewport_y = self.viewports[0].TopLeftY,
+            "far sun shadows: first matching mesh submission skipped"
+        ));
         FAR_SUN_MESH_SKIPPED.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -5527,7 +5534,7 @@ impl State {
         if self.masked_out() {
             return;
         }
-        if self.far_sun_atlas
+        if self.far_sun_tile != 0
             && crate::pipeline::host_pipeline(self.pipeline as This)
                 .is_some_and(|pipeline| self.skip_far_sun_mesh(pipeline))
         {
@@ -8195,19 +8202,29 @@ fn far_sun_shadows_enabled() -> bool {
     })
 }
 
-fn is_sun_atlas(desc: &D3D12_RESOURCE_DESC) -> bool {
-    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && (desc.Width, desc.Height) == (1280, 5120)
-        && desc.DepthOrArraySize == 1
-        && desc.SampleDesc.Count == 1
-        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+fn sun_atlas_tile(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        return 0;
+    }
+    // Four stacked square cascades, observed in the local Series S run
+    // and in the original fork's Series S capture.
+    match (desc.Width, desc.Height) {
+        (640, 2560) => 640,
+        (1280, 5120) => 1280,
+        _ => 0,
+    }
 }
 
-fn far_sun_viewport(viewports: &[D3D12_VIEWPORT]) -> bool {
+fn far_sun_viewport(tile: u32, viewports: &[D3D12_VIEWPORT]) -> bool {
     let [vp] = viewports else { return false };
-    vp.TopLeftX == 0.0 && vp.Width == 1280.0 && vp.Height == 1280.0
-        && (vp.TopLeftY == 2560.0 || vp.TopLeftY == 3840.0)
+    let extent = tile as f32;
+    tile != 0 && vp.TopLeftX == 0.0 && vp.Width == extent && vp.Height == extent
+        && (vp.TopLeftY == 2.0 * extent || vp.TopLeftY == 3.0 * extent)
 }
 
 pub(crate) fn report_far_sun_shadows(frames: f64) {
@@ -8229,21 +8246,26 @@ fn far_sun_shadow_filter_accepts_only_the_measured_far_cascades() {
         ..Default::default()
     };
     atlas.SampleDesc.Count = 1;
-    assert!(is_sun_atlas(&atlas));
-    let local = D3D12_RESOURCE_DESC { Width: 1536, Height: 1536, ..atlas };
-    assert!(!is_sun_atlas(&local));
-    atlas.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    assert!(!is_sun_atlas(&atlas));
-
-    let mut vp = D3D12_VIEWPORT { Width: 1280.0, Height: 1280.0, ..Default::default() };
-    for (row, skip) in [(0.0, false), (1280.0, false), (2560.0, true), (3840.0, true), (5120.0, false)] {
-        vp.TopLeftY = row;
-        assert_eq!(far_sun_viewport(&[vp]), skip);
+    for tile in [640, 1280] {
+        let resource = D3D12_RESOURCE_DESC { Width: u64::from(tile), Height: tile * 4, ..atlas };
+        assert_eq!(sun_atlas_tile(&resource), tile);
+        let extent = tile as f32;
+        let mut vp = D3D12_VIEWPORT { Width: extent, Height: extent, ..Default::default() };
+        for (row, skip) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            vp.TopLeftY = row as f32 * extent;
+            assert_eq!(far_sun_viewport(tile, &[vp]), skip);
+        }
+        vp.TopLeftY = 2.0 * extent;
+        assert!(!far_sun_viewport(tile, &[vp, vp]));
+        assert!(!far_sun_viewport(tile * 2, &[vp]));
+        vp.TopLeftX = 1.0;
+        assert!(!far_sun_viewport(tile, &[vp]));
     }
-    vp.TopLeftY = 2560.0;
-    assert!(!far_sun_viewport(&[vp, vp]));
-    vp.TopLeftX = 1.0;
-    assert!(!far_sun_viewport(&[vp]));
+
+    let local = D3D12_RESOURCE_DESC { Width: 1536, Height: 1536, ..atlas };
+    assert_eq!(sun_atlas_tile(&local), 0);
+    atlas.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert_eq!(sun_atlas_tile(&atlas), 0);
 }
 
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
