@@ -1,6 +1,6 @@
 # Larp RC4 Performance
 
-An experimental source fork of LarpCity AMD RC4 for Windows. The cumulative branch was tested on an RTX 4060 Laptop GPU with 16 GB of system RAM, using the Series S profile at 1080p with frame generation off.
+A performance fork of LarpCity AMD RC4 for Windows. The cumulative branch was tested on an RTX 4060 Laptop GPU with 16 GB of system RAM, using the Series S profile at 1080p with frame generation off.
 
 ## Changes
 
@@ -14,7 +14,7 @@ An experimental source fork of LarpCity AMD RC4 for Windows. The cumulative bran
 
 Follow the upstream build instructions in [UPSTREAM.md](UPSTREAM.md). Build from this checkout with `cargo build --release --locked -p larp` and use the matching `target/shader-replace` output. The upstream instructions cover the separate runtime dependencies. Use your own title files and a separate data and cache location when comparing builds.
 
-To reproduce the experimental launch configuration, set these in the launcherâ€™s environment setup before launching the Series S profile.
+To reproduce the tested launch configuration, set these in the launcherÃ¢â‚¬â„¢s environment setup before launching the Series S profile.
 
 | Variable | Test value | Effect |
 | --- | --- | --- |
