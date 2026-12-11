@@ -1,4 +1,8 @@
-# LarpCity (`larp`)
+# Larp RC4 Performance
+
+Experimental cumulative fork of LarpCity AMD RC4. See [fork changes, build notes, and credits](FORK.md).
+
+## Upstream LarpCity README
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
