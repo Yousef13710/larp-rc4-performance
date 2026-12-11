@@ -12,9 +12,9 @@ An experimental source fork of LarpCity AMD RC4 for Windows. The cumulative bran
 
 ## Build and test
 
-Follow the upstream build instructions in [README.md](README.md). Build from this checkout with `cargo build --release --locked -p larp` and use the matching `target/shader-replace` output. The upstream instructions cover the separate runtime dependencies. Use your own title files and a separate data and cache location when comparing builds.
+Follow the upstream build instructions in [UPSTREAM.md](UPSTREAM.md). Build from this checkout with `cargo build --release --locked -p larp` and use the matching `target/shader-replace` output. The upstream instructions cover the separate runtime dependencies. Use your own title files and a separate data and cache location when comparing builds.
 
-To reproduce the experimental launch configuration, set these in the launcher’s environment setup before launching the Series S profile.
+To reproduce the experimental launch configuration, set these in the launcherâ€™s environment setup before launching the Series S profile.
 
 | Variable | Test value | Effect |
 | --- | --- | --- |
