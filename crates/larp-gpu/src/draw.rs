@@ -380,6 +380,7 @@ pub(crate) struct State {
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
+    far_sun_atlas: bool,
     /// The host list's last uses of its textures (`HostList::uses_key`)
     /// and the depth view's use when the targets were last noted as used:
     /// while both are the same they are not noted again
@@ -2610,6 +2611,7 @@ impl State {
             depth,
             targets_key,
             depth_state,
+            far_sun_atlas,
             targets_noted,
             topology,
             topology_set,
@@ -2675,6 +2677,7 @@ impl State {
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
+        *far_sun_atlas = false;
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
@@ -3058,13 +3061,25 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.far_sun_atlas = false;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let view = record.depth_desc();
+            self.depth_state = depth_state(texture, view.as_ref());
+            if self.target_handles.is_empty() && far_sun_shadows_enabled() {
+                // SAFETY: the target lookup holds a live host resource, and a
+                // TEXTURE2D DSV initializes the Texture2D member of its union.
+                let desc = unsafe { texture.GetDesc() };
+                self.far_sun_atlas = is_sun_atlas(&desc) && view.is_some_and(|view| {
+                    view.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+                        && view.Flags.0 == 0
+                        && unsafe { view.Anonymous.Texture2D.MipSlice == 0 }
+                });
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, view.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -5487,10 +5502,35 @@ impl State {
         out
     }
 
+    /// Reuse the stock clears and near/local passes; omit just the mesh
+    /// dispatch in the two far viewports of the measured Series S sun atlas.
+    fn skip_far_sun_mesh(&self, pipeline: &crate::pipeline::host::HostPipeline) -> bool {
+        if !self.far_sun_atlas || !far_sun_viewport(&self.viewports) || !pipeline.mesh
+            || pipeline.samples != 1
+            || pipeline.stages.is_empty()
+            || pipeline.stages.iter().any(|stage| {
+                !stage.root_uavs.is_empty()
+                    || stage.plan.table_used.iter().any(|view| view.kind == larp_shader::ResourceType::Uav)
+                    || stage.plan.memory
+                    || stage.plan.tables.iter().any(|table| !table.indexed.is_empty())
+            })
+        {
+            return false;
+        }
+        FAR_SUN_MESH_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
+            return;
+        }
+        if self.far_sun_atlas
+            && crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_some_and(|pipeline| self.skip_far_sun_mesh(pipeline))
+        {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -7272,6 +7312,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == MESH && self.skip_far_sun_mesh(p) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -8140,6 +8183,67 @@ fn emit_topology(list: &HostList, topology: u32) {
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+static FAR_SUN_MESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn far_sun_shadows_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::console::current() == crate::console::Console::SeriesS
+            && std::env::var("LARP_FAR_SUN_SHADOWS").as_deref() == Ok("1")
+    })
+}
+
+fn is_sun_atlas(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && (desc.Width, desc.Height) == (1280, 5120)
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+fn far_sun_viewport(viewports: &[D3D12_VIEWPORT]) -> bool {
+    let [vp] = viewports else { return false };
+    vp.TopLeftX == 0.0 && vp.Width == 1280.0 && vp.Height == 1280.0
+        && (vp.TopLeftY == 2560.0 || vp.TopLeftY == 3840.0)
+}
+
+pub(crate) fn report_far_sun_shadows(frames: f64) {
+    let skipped = FAR_SUN_MESH_SKIPPED.swap(0, Ordering::Relaxed);
+    if skipped != 0 {
+        tracing::info!(skipped, per_frame = skipped as f64 / frames,
+            "far sun shadows: mesh submissions skipped");
+    }
+}
+
+#[test]
+fn far_sun_shadow_filter_accepts_only_the_measured_far_cascades() {
+    let mut atlas = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 1280,
+        Height: 5120,
+        DepthOrArraySize: 1,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    atlas.SampleDesc.Count = 1;
+    assert!(is_sun_atlas(&atlas));
+    let local = D3D12_RESOURCE_DESC { Width: 1536, Height: 1536, ..atlas };
+    assert!(!is_sun_atlas(&local));
+    atlas.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(!is_sun_atlas(&atlas));
+
+    let mut vp = D3D12_VIEWPORT { Width: 1280.0, Height: 1280.0, ..Default::default() };
+    for (row, skip) in [(0.0, false), (1280.0, false), (2560.0, true), (3840.0, true), (5120.0, false)] {
+        vp.TopLeftY = row;
+        assert_eq!(far_sun_viewport(&[vp]), skip);
+    }
+    vp.TopLeftY = 2560.0;
+    assert!(!far_sun_viewport(&[vp, vp]));
+    vp.TopLeftX = 1.0;
+    assert!(!far_sun_viewport(&[vp]));
 }
 
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
