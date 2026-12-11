@@ -852,10 +852,21 @@ pub struct RenderPhases {
     pub invoke: Function,
     /// The offset of the phase's number (32 bits) in the record it is
     /// called with.
+    pub queue: RenderPhaseQueue,
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
 }
+
+/// Validated phase queue locations for this title image.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderPhaseQueue {
+    pub take_lock: crate::mips::CallSite,
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+}
+
 
 /// The title's statements that a range of its graphics heap (regions R2 to
 /// R4) is written, for the heap as a card buffer (`larp_gpu` `heapfeed`).
@@ -1580,6 +1591,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.
         invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
+        queue: RenderPhaseQueue {
+            take_lock: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            ring: 0x9C3_BA30,
+            read: 0x9C3_BE4C,
+            count: 0x9C3_BE50,
+        },
         id: 0x1C,
         names: &[
             (1, "lighting"),

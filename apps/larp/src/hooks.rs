@@ -1331,6 +1331,92 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
+static PHASE_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PHASE_COST: [std::sync::atomic::AtomicU32; 256] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+static TAKE_PHASE_LOCK: AtomicUsize = AtomicUsize::new(0);
+static PHASE_QUEUE: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+static PROMOTED_THIS_FRAME: AtomicUsize = AtomicUsize::new(0);
+static PROMOTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+const PHASE_RING_SIZE: usize = 128;
+const HEAVY_PHASE_US: u32 = 8_000;
+const FIRST_FRAME_PHASE: u32 = 62;
+
+extern "system" fn take_phase_locked(lock: usize) -> u64 {
+    // SAFETY: the target decoded from the verified original call instruction.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(TAKE_PHASE_LOCK.load(Ordering::Acquire)) };
+    let result = original(lock);
+    if PROMOTED_THIS_FRAME.load(Ordering::Relaxed) < 2
+        && let Some(&(ring, read, count)) = PHASE_QUEUE.get()
+    {
+        // SAFETY: this call has just taken the title's lock for the matched queue.
+        let moved = unsafe {
+            let ring = &mut *(ring as *mut [usize; PHASE_RING_SIZE]);
+            promote_render_phase(ring, (read as *const i32).read(), (count as *const i32).read(), |job| {
+                let id = ((job + 8) as *const u32).read() as usize;
+                PHASE_COST.get(id).map_or(0, |cost| cost.load(Ordering::Relaxed))
+            })
+        };
+        if moved {
+            PROMOTED_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+            if PROMOTED_TOTAL.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!("render phase order: promoted first heavy job");
+            }
+        }
+    }
+    result
+}
+
+/// Only reorder recording jobs before the first batch sentinel. The title
+/// still submits their completed command lists in the original phase order.
+fn promote_render_phase(
+    ring: &mut [usize; PHASE_RING_SIZE],
+    read: i32,
+    count: i32,
+    cost: impl Fn(usize) -> u32,
+) -> bool {
+    if !(-1..PHASE_RING_SIZE as i32).contains(&read)
+        || !(2..=PHASE_RING_SIZE as i32).contains(&count)
+    {
+        return false;
+    }
+    let slot = |i: usize| (read as usize).wrapping_add(1).wrapping_add(i) % PHASE_RING_SIZE;
+    let (mut best, mut longest) = (0, 0);
+    for i in 0..count as usize {
+        let job = ring[slot(i)];
+        if job == 0 {
+            break;
+        }
+        let us = cost(job);
+        if us > longest {
+            (best, longest) = (i, us);
+        }
+    }
+    if best == 0 || longest < HEAVY_PHASE_US {
+        return false;
+    }
+    let job = ring[slot(best)];
+    for i in (0..best).rev() {
+        ring[slot(i + 1)] = ring[slot(i)];
+    }
+    ring[slot(0)] = job;
+    true
+}
+
+#[test]
+fn phase_order_preserves_ring_wrap_ties_and_batch_end() {
+    let mut ring = [0; PHASE_RING_SIZE];
+    ring[127] = 1;
+    ring[0] = 2;
+    ring[1] = 3;
+    ring[3] = 4;
+    let costs = [0, 10, 9_000, 9_000, 20_000];
+    assert!(promote_render_phase(&mut ring, 126, 5, |job| costs[job]));
+    assert_eq!([ring[127], ring[0], ring[1], ring[2], ring[3]], [2, 1, 3, 0, 4]);
+    assert!(!promote_render_phase(&mut ring, 126, 5, |job| costs[job]));
+}
+
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`larp_hle::cardzones::title_records`), and a zone on this thread.
@@ -1342,7 +1428,19 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let started = PHASE_CLOCK.get().map(|clock| clock.elapsed());
+    if started.is_some() && id == FIRST_FRAME_PHASE {
+        PROMOTED_THIS_FRAME.store(0, Ordering::Relaxed);
+    }
     let result = original(phase);
+    if let Some(started) = started
+        && let Some(cost) = PHASE_COST.get(id as usize)
+        && let Some(clock) = PHASE_CLOCK.get()
+    {
+        let us = clock.elapsed().saturating_sub(started).as_micros().min(u128::from(u32::MAX / 8)) as u32;
+        let old = cost.load(Ordering::Relaxed);
+        cost.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Ordering::Relaxed);
+    }
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -1352,7 +1450,8 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let ordered = std::env::var("LARP_PHASE_ORDER").as_deref() == Ok("1");
+    if !(ordered || larp_tracy::ON) {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1378,7 +1477,26 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+            return;
+        }
+    }
+    if !ordered {
+        return;
+    }
+    let q = phases.queue;
+    let site = base + q.take_lock.rva;
+    let rel = i32::from_le_bytes(q.take_lock.bytes[1..].try_into().unwrap());
+    TAKE_PHASE_LOCK.store((site + 5).wrapping_add_signed(rel as isize), Ordering::Release);
+    // SAFETY: same matched title image; call_site checks all original instruction bytes.
+    match unsafe { larp_loader::call_site(site, &q.take_lock.bytes, take_phase_locked as *const () as usize) } {
+        Ok(()) => {
+            let _ = PHASE_QUEUE.set((base + q.ring, base + q.read, base + q.count));
+            let _ = PHASE_CLOCK.set(std::time::Instant::now());
+            tracing::info!("render phase order: heavy recording jobs enabled");
+        }
+        Err(e) => tracing::warn!(error = %e, "render phase order: original job queue kept"),
     }
 }
 
