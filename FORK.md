@@ -14,7 +14,7 @@ A performance fork of LarpCity AMD RC4 for Windows. The cumulative branch was te
 
 Follow the upstream build instructions in [UPSTREAM.md](UPSTREAM.md). Build from this checkout with `cargo build --release --locked -p larp` and use the matching `target/shader-replace` output. The upstream instructions cover the separate runtime dependencies. Use your own title files and a separate data and cache location when comparing builds.
 
-To reproduce the tested launch configuration, set these in the launcherÃ¢â‚¬â„¢s environment setup before launching the Series S profile.
+To reproduce the tested launch configuration, set these in the launcher’s environment setup before launching the Series S profile.
 
 | Variable | Test value | Effect |
 | --- | --- | --- |
